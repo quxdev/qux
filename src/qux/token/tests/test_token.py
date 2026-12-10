@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.http import Http404, JsonResponse
 from django.test import RequestFactory, TestCase
+from django.urls import reverse
 from django.views.generic import CreateView as _CreateView
 
 from rest_framework.exceptions import AuthenticationFailed
@@ -315,3 +316,39 @@ class TestCustomTokenDeleteViewGetSuccessURL(TestCase):
     def test_get_success_url(self):
         url = CustomTokenDeleteView.get_success_url()
         self.assertIn("account/tokens", url)
+
+
+class TestCustomTokenCrossUserIsolation(TestCase):
+    """#11: edit/delete must not reach another user's token."""
+
+    def setUp(self):
+        self.owner = User.objects.create_user("owner", password="pass")
+        self.other = User.objects.create_user("other", password="pass")
+        self.token = CustomToken.objects.create(name="orig", user=self.owner)
+        self.client.force_login(self.other)
+
+    def test_other_user_cannot_view_edit_form(self):
+        r = self.client.get(reverse("qux_token:edit", kwargs={"pk": self.token.pk}))
+        self.assertEqual(r.status_code, 404)
+
+    def test_other_user_cannot_rename(self):
+        r = self.client.post(
+            reverse("qux_token:edit", kwargs={"pk": self.token.pk}), {"name": "pwned"}
+        )
+        self.assertEqual(r.status_code, 404)
+        self.token.refresh_from_db()
+        self.assertEqual(self.token.name, "orig")
+
+    def test_other_user_cannot_delete(self):
+        url = reverse("qux_token:delete", kwargs={"pk": self.token.pk})
+        self.assertEqual(self.client.get(url).status_code, 404)
+        self.assertEqual(self.client.post(url).status_code, 404)
+        self.assertTrue(CustomToken.objects.filter(pk=self.token.pk).exists())
+
+    def test_owner_can_still_rename_and_delete(self):
+        self.client.force_login(self.owner)
+        self.client.post(reverse("qux_token:edit", kwargs={"pk": self.token.pk}), {"name": "new"})
+        self.token.refresh_from_db()
+        self.assertEqual(self.token.name, "new")
+        self.client.post(reverse("qux_token:delete", kwargs={"pk": self.token.pk}))
+        self.assertFalse(CustomToken.objects.filter(pk=self.token.pk).exists())

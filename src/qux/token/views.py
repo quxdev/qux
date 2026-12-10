@@ -13,6 +13,16 @@ from .forms import CustomTokenForm
 from .models import CustomToken
 
 
+class UserScopedMixin:
+    """Restrict object lookups to the requesting user's own tokens.
+
+    Cross-user pks resolve to 404, not 403, so ids are not an existence oracle.
+    """
+
+    def get_queryset(self):
+        return CustomToken.objects.filter(user=self.request.user)
+
+
 class CustomTokenListView(SEOMixin, LoginRequiredMixin, ListView):
     model = CustomToken
     queryset = CustomToken.objects.all()
@@ -76,7 +86,7 @@ class CustomTokenCreateView(SEOMixin, LoginRequiredMixin, CreateView):
         return reverse("qux_token:key", kwargs={"key": self.object.key})
 
 
-class CustomTokenUpdateView(SEOMixin, LoginRequiredMixin, UpdateView):
+class CustomTokenUpdateView(SEOMixin, LoginRequiredMixin, UserScopedMixin, UpdateView):
     model = CustomToken
     form_class = CustomTokenForm
     template_name = (
@@ -91,7 +101,7 @@ class CustomTokenUpdateView(SEOMixin, LoginRequiredMixin, UpdateView):
         return reverse("qux_token:home")
 
 
-class CustomTokenDeleteView(SEOMixin, LoginRequiredMixin, DeleteView):
+class CustomTokenDeleteView(SEOMixin, LoginRequiredMixin, UserScopedMixin, DeleteView):
     model = CustomToken
     extra_context = {"base_template": getattr(settings, "ROOT_TEMPLATE", "_blank.html")}
 
