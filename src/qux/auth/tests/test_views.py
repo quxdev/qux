@@ -6,6 +6,7 @@ from django.contrib.messages.middleware import MessageMiddleware
 from django.contrib.sessions.middleware import SessionMiddleware
 from django.http import HttpResponse
 from django.test import RequestFactory, TestCase, override_settings
+from django.urls import reverse
 from django.utils.encoding import force_bytes
 from django.utils.http import urlsafe_base64_encode
 
@@ -415,3 +416,40 @@ class TestLoginRequest(TestCase):
         request.user = AnonymousUser()
         response = login_request(request)
         assert response.status_code == 200
+
+
+class SetPasswordViewTests(TestCase):
+    """#12: set-password is for users with no password only."""
+
+    NEW = {"new_password1": "Zq9!longpass77", "new_password2": "Zq9!longpass77"}
+
+    def _url(self):
+        return reverse("qux_auth:set_password")
+
+    def test_user_with_password_cannot_overwrite(self):
+        u = User.objects.create_user("hasPw", "h@x.com", "oldpw")
+        before = u.password
+        self.client.force_login(u)
+        r = self.client.post(self._url(), self.NEW)
+        u.refresh_from_db()
+        self.assertRedirects(r, reverse("qux_auth:change_password"), fetch_redirect_response=False)
+        self.assertEqual(u.password, before)
+
+    def test_magic_link_user_with_empty_password_can_set_and_stays_logged_in(self):
+        u = User.objects.create(username="ml", email="ml@x.com", is_active=True)
+        self.assertEqual(u.password, "")
+        self.client.force_login(u)
+        self.client.post(self._url(), self.NEW)
+        u.refresh_from_db()
+        self.assertTrue(u.check_password(self.NEW["new_password1"]))
+        self.assertIn("_auth_user_id", self.client.session)
+        self.assertEqual(self.client.get(self._url()).status_code, 302)  # still authenticated
+
+    def test_unusable_password_user_can_set(self):
+        u = User.objects.create_user("unus", "u@x.com")
+        u.set_unusable_password()
+        u.save()
+        self.client.force_login(u)
+        self.client.post(self._url(), self.NEW)
+        u.refresh_from_db()
+        self.assertTrue(u.check_password(self.NEW["new_password1"]))

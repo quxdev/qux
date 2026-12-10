@@ -732,9 +732,18 @@ class QuxSetPasswordView(LoginRequiredMixin, SEOMixin, TemplateView):
         "base_template": getattr(settings, "ROOT_TEMPLATE", "_blank.html"),
     }
 
+    @staticmethod
+    def _has_credential(user):
+        """True when the user already holds a usable password.
+
+        Magic-link users are created with password="", which Django still reports as
+        usable, so both the empty and the "!"-prefixed unusable forms count as none.
+        """
+        return bool(user.password) and user.has_usable_password()
+
     def get(self, request):
         # If user already has a password, redirect them
-        if request.user.password:
+        if self._has_credential(request.user):
             redirect_to = request.GET.get("next") or settings.LOGIN_REDIRECT_URL
             return redirect(redirect_to)
         return super().get(request)
@@ -745,6 +754,10 @@ class QuxSetPasswordView(LoginRequiredMixin, SEOMixin, TemplateView):
         return ctx
 
     def post(self, request):
+        # Setting without the old password is only for users who have none. Anyone
+        # else must go through change_password, which verifies it.
+        if self._has_credential(request.user):
+            return redirect("qux_auth:change_password")
         form = CustomSetPasswordForm(request.user, request.POST)
         if not form.is_valid():
             return self.render_to_response({"form": form})
@@ -753,6 +766,8 @@ class QuxSetPasswordView(LoginRequiredMixin, SEOMixin, TemplateView):
         user = request.user
         user.set_password(form.cleaned_data.get("new_password1"))
         user.save()
+        # set_password changes the session auth hash; keep this session alive.
+        update_session_auth_hash(request, user)
 
         messages.success(request, "Password set successfully!")
 
