@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import logging
 import time
 from datetime import datetime, timezone
@@ -26,11 +27,13 @@ from django.contrib.auth.views import (
 from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist
 from django.core.mail import send_mail
+from django.db import IntegrityError, transaction
 from django.http import Http404, HttpResponse
 from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse, reverse_lazy
 from django.utils.encoding import force_bytes, force_str
+from django.utils.html import format_html
 from django.utils.http import base36_to_int, urlsafe_base64_decode, urlsafe_base64_encode
 from django.utils.timezone import now as django_now
 from django.views.generic import TemplateView, View
@@ -39,6 +42,7 @@ from qux.seo.mixin import SEOMixin
 from qux.telemetry import EVENTS, emit
 from qux.telemetry import events as qux_events
 
+from ..clientip import client_ip, recorded_ip
 from ..forms import (
     BaseSignupForm,
     ChangePasswordForm,
@@ -49,7 +53,14 @@ from ..forms import (
     MagicLinkRequestForm,
     SignupForm,
 )
-from ..tokens import account_activation_token, magic_link_token
+from ..models import MagicLinkRequest
+from ..redirects import safe_next
+from ..tokens import (
+    account_activation_token,
+    magic_link_token,
+    make_new_address_token,
+    read_new_address_token,
+)
 
 logger = logging.getLogger("qux")
 User = get_user_model()
@@ -93,13 +104,15 @@ class QuxSignupView(View):
             data = {
                 "title": "Verify account",
                 "messages": [
-                    (
-                        f"We have sent an account verification email to <b>{to_email}</b> "
-                        "to complete your registration."
+                    format_html(
+                        "We have sent an account verification email to <b>{}</b> "
+                        "to complete your registration.",
+                        to_email,
                     ),
-                    (
-                        "Check the <b>spam</b> folder if you do not see the email within a "
-                        "few minutes of the request."
+                    format_html(
+                        "Check the <b>{}</b> folder if you do not see the email within a "
+                        "few minutes of the request.",
+                        "spam",
                     ),
                 ],
             }
@@ -177,9 +190,9 @@ class QuxActivateView(View):
             login(request, user, backend="django.contrib.auth.backends.ModelBackend")
             data = {
                 "title": "Account verified",
-                "messages": [
-                    '<a style="color:red" href="/">Click here</a> to continue to your account.'
-                ],
+                "messages": ["Your account is verified."],
+                "action_url": "/",
+                "action_label": "Continue to your account",
             }
             return render(request, "message.html", data)
 
@@ -337,7 +350,7 @@ def login_request(request):
     """
     Function based login view.
     """
-    next_path = request.GET.get("next")
+    next_path = safe_next(request)
     if request.user.is_authenticated:
         return redirect(settings.LOGIN_REDIRECT_URL)
 
@@ -364,6 +377,11 @@ def login_request(request):
         "form": form,
     }
     return render(request, "login.html", data)
+
+
+def _binding_key(ident):
+    """Session key remembering the link sent to this browser for one account/address."""
+    return "qux_ml_bind:" + hashlib.sha256(str(ident).encode()).hexdigest()[:16]
 
 
 class MagicLinkRequestView(SEOMixin, TemplateView):
@@ -393,17 +411,15 @@ class MagicLinkRequestView(SEOMixin, TemplateView):
             ctx["form"] = MagicLinkRequestForm(initial=initial)
         return ctx
 
-    def get(self, request):
+    def get(self, request, *args, **kwargs):
         if request.user.is_authenticated:
             return redirect(settings.LOGIN_REDIRECT_URL)
-        return super().get(request)
+        return super().get(request, *args, **kwargs)
 
     def _get_fingerprint(self, request):
-        ip = request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip() or request.META.get(
-            "REMOTE_ADDR", ""
-        )
-        ua = request.META.get("HTTP_USER_AGENT", "")
-        return hashlib.sha256(f"{ip}:{ua}".encode()).hexdigest()
+        # Address only: User-Agent is client-chosen, so mixing it in lets a caller mint
+        # a fresh bucket per request.
+        return hashlib.sha256(client_ip(request).encode()).hexdigest()
 
     def _is_rate_limited(self, request, email):
         """Returns (is_limited, is_email_limit)"""
@@ -462,22 +478,20 @@ class MagicLinkRequestView(SEOMixin, TemplateView):
             {
                 "title": "Check your email",
                 "messages": [
-                    f"We sent a magic link to <b>{email}</b>. It expires in {expiration_time}.",
+                    format_html(
+                        "We sent a magic link to <b>{}</b>. It expires in {}.",
+                        email,
+                        expiration_time,
+                    ),
                     "Check spam if you do not see it in a couple of minutes.",
                 ],
                 "show_login_link": True,
             },
         )
 
-    def post(self, request):
-        form = MagicLinkRequestForm(request.POST)
-        if not form.is_valid():
-            return self.render_to_response({"form": form})
-
-        email = form.cleaned_data["email"].strip().lower()
-        render_ts = form.cleaned_data.get("render_ts")
-        now = time.time()
-
+    def _screen(self, request, form, email):
+        """Return a response when the request is refused, else None."""
+        refused = None
         # 1. Honeypot check
         if form.cleaned_data.get("phone_number"):
             logger.warning(
@@ -486,19 +500,22 @@ class MagicLinkRequestView(SEOMixin, TemplateView):
                 request.META.get("REMOTE_ADDR"),
             )
             qux_events.auth_magic_link_refused(reason="bot_check")
-            return self._success_response(request, email)
+            refused = self._success_response(request, email)
 
         # 2. Timing check (Silent)
-        min_time = getattr(settings, "MAGIC_LINK_MIN_SUBMIT_TIME", 2)
-        if render_ts and (now - render_ts) < min_time:
-            logger.warning("Bot detected via timing: %s submitted in %.2fs", email, now - render_ts)
-            qux_events.auth_magic_link_refused(reason="bot_check")
-            return self._success_response(request, email)
+        render_ts = form.cleaned_data.get("render_ts")
+        elapsed = time.time() - render_ts if render_ts else None
+        if refused is None and elapsed is not None:
+            if elapsed < getattr(settings, "MAGIC_LINK_MIN_SUBMIT_TIME", 2):
+                logger.warning("Bot detected via timing: %s submitted in %.2fs", email, elapsed)
+                qux_events.auth_magic_link_refused(reason="bot_check")
+                refused = self._success_response(request, email)
 
         # 3. Domain check
-        blocked_domains = getattr(settings, "BLOCKED_DOMAIN_FOR_MAGIC_LINK", [])
         email_domain = email.split("@")[-1] if "@" in email else ""
-        if email_domain in blocked_domains:
+        if refused is None and email_domain in getattr(
+            settings, "BLOCKED_DOMAIN_FOR_MAGIC_LINK", []
+        ):
             logger.warning(
                 "Domain blocked for magic link: %s from %s",
                 email,
@@ -506,43 +523,82 @@ class MagicLinkRequestView(SEOMixin, TemplateView):
             )
             qux_events.auth_magic_link_refused(reason="blocked_domain")
             error_msg = "Magic links are not available for personal email addresses."
-            return self._error_response(request, "Please use your work email", [error_msg])
+            refused = self._error_response(request, "Please use your work email", [error_msg])
 
         # 4. Rate limiting (Transparent to users)
-        limited, is_email_limit = self._is_rate_limited(request, email)
-        if limited:
+        if refused is None and self._is_rate_limited(request, email)[0]:
             qux_events.auth_magic_link_refused(reason="rate_limit")
             error_msg = (
                 "You have requested too many magic links. Please wait an hour and try again."
             )
-            return self._error_response(request, "Too many requests", [error_msg])
+            refused = self._error_response(request, "Too many requests", [error_msg])
+        return refused
 
-        try:
-            user = User.objects.get(email=email)
-        except ObjectDoesNotExist:
-            base_username = email
-            candidate_username = base_username
-            suffix = 1
-            while User.objects.filter(username=candidate_username).exists():
-                candidate_username = f"{base_username}{suffix}"
-                suffix += 1
-            user = User.objects.create(
-                username=candidate_username,
-                email=email,
-                is_active=True,
+    @staticmethod
+    def _lookup_account(email):
+        """Return ``(user, refusal_reason)`` for an address; at most one is set.
+
+        No user and no reason means the address has no account yet.
+        """
+        matches = list(User.objects.filter(email__iexact=email).order_by("pk")[:2])
+        if len(matches) > 1:
+            # Which account is this person? Guessing could sign them in to the wrong one.
+            return None, "ambiguous_email"
+        if matches:
+            return matches[0], None
+        if User.objects.filter(username__iexact=email).exists():
+            # Someone holds this address as a username but not as an email. Owning the
+            # mailbox does not make the address theirs, so never sign in to that account
+            # (it could have been registered to pre-empt the real owner) and never create
+            # a second one.
+            return None, "username_conflict"
+        return None, None
+
+    @staticmethod
+    def _link_for(request, user, email, domain):
+        """Return the absolute link to email, and remember it in this browser's session.
+
+        Only the browser that holds the remembered value signs in on a bare GET (see
+        MagicLinkLoginView). A mail scanner or any other device lands on the confirm page.
+        """
+        if user is not None:
+            token = magic_link_token.make_token(user)
+            ident = user.pk
+            path = reverse(
+                "qux_auth:login_link",
+                kwargs={"uidb64": urlsafe_base64_encode(force_bytes(user.pk)), "token": token},
             )
-
-        uid = urlsafe_base64_encode(force_bytes(user.pk))
-        token = magic_link_token.make_token(user)
-        domain = request.build_absolute_uri("/")[:-1]
-        next_path = request.GET.get("next") or request.POST.get("next")
-        callback_kwargs = {"uidb64": uid, "token": token}
-        callback_url = reverse("qux_auth:login_link", kwargs=callback_kwargs)
+        else:
+            token = make_new_address_token(email)
+            ident = f"new:{email}"
+            path = reverse("qux_auth:login_link_new_address", kwargs={"token": token})
+        request.session[_binding_key(ident)] = token
+        next_path = safe_next(request)
         if next_path:
-            callback_url = f"{callback_url}?{urlencode({'next': next_path})}"
+            path = f"{path}?{urlencode({'next': next_path})}"
+        return domain + path
 
+    def post(self, request, *args, **kwargs):
+        form = MagicLinkRequestForm(request.POST)
+        if not form.is_valid():
+            return self.render_to_response({"form": form})
+
+        email = form.cleaned_data["email"].strip().lower()
+        refused = self._screen(request, form, email)
+        if refused is not None:
+            return refused
+
+        # No User is created here: an address nobody has verified gets a signed link,
+        # and the User is created when that link is confirmed.
+        user, reason = self._lookup_account(email)
+        if reason:
+            logger.warning("Magic link refused (%s) for %s", reason, email)
+            qux_events.auth_magic_link_refused(reason=reason)
+            return self._success_response(request, email)
+
+        domain = request.build_absolute_uri("/")[:-1]
+        magic_link_url = self._link_for(request, user, email, domain)
         expiration_time = self._get_expiration_time_str()
-        magic_link_url = domain + callback_url
         send_mail(
             subject="Your magic link",
             message=f"Sign in: {magic_link_url} (expires in {expiration_time}).",
@@ -558,12 +614,108 @@ class MagicLinkRequestView(SEOMixin, TemplateView):
                 },
             ),
         )
+        # Logged only once the mail has gone, so a pending row means a link was sent.
+        MagicLinkRequest.objects.create(
+            email=email,
+            requested_from_ip=recorded_ip(request),
+            requested_from_user_agent=request.META.get("HTTP_USER_AGENT", "")[:255],
+        )
 
         qux_events.auth_magic_link_requested()
         return self._success_response(request, email)
 
 
-class MagicLinkLoginView(SEOMixin, View):
+class MagicLinkConfirmView(SEOMixin, View):
+    """What both magic-link confirm views share: the pages, the log line, the sign-in."""
+
+    @staticmethod
+    def _log_magic_link_event(
+        request,
+        *,
+        status: str,
+        user: User | None,
+        reason: str | None = None,
+    ) -> None:
+        """Log a magic link login event for monitoring and counting."""
+        # %r on request-supplied values: a newline in them must not forge a log line.
+        logger.info(
+            "magic_link_login status=%s reason=%s user_id=%s email=%s ip=%s ua=%r next=%r",
+            status,
+            reason or "",
+            getattr(user, "id", None),
+            getattr(user, "email", ""),
+            client_ip(request),
+            request.META.get("HTTP_USER_AGENT", ""),
+            request.GET.get("next"),
+        )
+
+    @staticmethod
+    def _template(name):
+        bs5 = getattr(settings, "BOOTSTRAP", "bs4") == "bs5"
+        return f"bs5/{name}" if bs5 else name
+
+    def _invalid_response(self, request, user, status):
+        # Never echo the account (email) here: the uid is enumerable and this page is
+        # served to unauthenticated callers.
+        request_url = reverse("qux_auth:magic_link")
+        next_path = safe_next(request)
+        if next_path:
+            request_url = f"{request_url}?{urlencode({'next': next_path})}"
+        title = "Link expired" if status == "expired" else "Invalid link"
+        reason = (
+            "This magic link has expired."
+            if status == "expired"
+            else "This magic link is invalid. Please request a new one."
+        )
+        self._log_magic_link_event(request, status=status, user=user, reason=status)
+        return render(
+            request,
+            self._template("message.html"),
+            {
+                "title": title,
+                "messages": [reason],
+                "action_url": request_url,
+                "action_label": "Get a new magic link",
+            },
+        )
+
+    def _render_confirm(self, request, email):
+        return render(
+            request,
+            self._template("magic_link_confirm.html"),
+            {
+                "title": "Confirm sign in",
+                "email": email,
+                "base_template": getattr(settings, "ROOT_TEMPLATE", "_blank.html"),
+            },
+        )
+
+    def _complete_login(self, request, user):
+        next_path = safe_next(request)
+        login(request, user)  # updates last_login, which invalidates this token
+        request.session.pop(_binding_key(user.pk), None)
+        MagicLinkRequest.objects.filter(email__iexact=user.email, consumed_at__isnull=True).update(
+            consumed_at=django_now(), consumed_from_ip=recorded_ip(request), user=user
+        )
+        self._log_magic_link_event(request, status="success", user=user)
+        emit(EVENTS.AUTH_MAGIC_LINK_CONSUMED, ok=True)
+        # If first-time login (no first_name/last_name), route to complete-profile
+        if (
+            getattr(settings, "SHOW_COMPLETE_PROFILE_FORM", False)
+            and not user.first_name
+            and not user.last_name
+        ):
+            url = reverse("qux_auth:update_profile")
+            if next_path:
+                url = f"{url}?{urlencode({'next': next_path})}"
+            return redirect(url)
+
+        return redirect(next_path or settings.LOGIN_REDIRECT_URL)
+
+
+class MagicLinkLoginView(MagicLinkConfirmView):
+    """Confirm a link sent to an existing account (``uidb64`` is the user pk)."""
+
     @staticmethod
     def _get_token_status(user: User | None, token: str) -> str:
         """Return one of: "valid", "expired", or "invalid" using public APIs."""
@@ -588,99 +740,76 @@ class MagicLinkLoginView(SEOMixin, View):
         return "valid" if magic_link_token.check_token(user, token) else "invalid"
 
     @staticmethod
-    def _log_magic_link_event(
-        request,
-        *,
-        status: str,
-        user: User | None,
-        reason: str | None = None,
-    ) -> None:
-        """Log a magic link login event for monitoring and counting."""
-        forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
-        ip = (
-            forwarded_for.split(",")[0].strip()
-            if forwarded_for
-            else request.META.get("REMOTE_ADDR", "")
-        )
-        ua = request.META.get("HTTP_USER_AGENT", "")
-        next_path = request.GET.get("next")
-        user_id = getattr(user, "id", None)
-        email = getattr(user, "email", "")
-        logger.info(
-            "magic_link_login status=%s reason=%s user_id=%s email=%s ip=%s ua=%s next=%s",
-            status,
-            reason or "",
-            user_id,
-            email,
-            ip,
-            ua,
-            next_path,
-        )
-
-    def get(self, request, uidb64, token):
+    def _resolve_user(uidb64):
         try:
             uid = force_str(urlsafe_base64_decode(uidb64))
-            user = User.objects.get(pk=uid)
+            return User.objects.get(pk=uid)
         except (TypeError, ValueError, OverflowError, ObjectDoesNotExist):
-            user = None
+            return None
 
+    def get(self, request, uidb64, token):
+        # A bare GET signs in only the browser that requested the link. Anyone else
+        # (mail scanner, link preview, another device, an attacker's link) gets the
+        # confirm page and no state change, so a scanner cannot use up the link.
+        user = self._resolve_user(uidb64)
         status = self._get_token_status(user, token)
-
         if status != "valid":
-            next_path = request.GET.get("next")
-            magic_link_url = reverse("qux_auth:magic_link")
-            if next_path:
-                magic_link_url = f"{magic_link_url}?next={next_path}"
-            # Pre-fill email if we could resolve the user
-            if user and user.email:
-                sep = "&" if "?" in magic_link_url else "?"
-                magic_link_url = f"{magic_link_url}{sep}email={user.email}"
-            title = "Link expired" if status == "expired" else "Invalid link"
-            reason = (
-                "This magic link has expired."
-                if status == "expired"
-                else "This magic link is invalid. Please request a new one."
-            )
-            self._log_magic_link_event(
-                request,
-                status=status,
-                user=user,
-                reason="expired" if status == "expired" else "invalid",
-            )
-            return render(
-                request,
-                "message.html",
-                {
-                    "title": title,
-                    "messages": [
-                        reason,
-                        (
-                            f'<a class="btn btn-outline-primary btn-block w-100 py-2 mt-3" '
-                            f'href="{magic_link_url}">Get a new magic link</a>'
-                        ),
-                    ],
-                },
-            )
-        # Proceed to login directly on GET (fast one-click flow)
-        next_path = request.GET.get("next")
-        login(request, user)
-        self._log_magic_link_event(request, status="success", user=user)
-        emit(EVENTS.AUTH_MAGIC_LINK_CONSUMED, ok=True)
-        # If first-time login (no first_name/last_name), route to complete-profile
-        if (
-            user
-            and hasattr(settings, "SHOW_COMPLETE_PROFILE_FORM")
-            and settings.SHOW_COMPLETE_PROFILE_FORM
-            and not user.first_name
-            and not user.last_name
-        ):
-            url = reverse("qux_auth:update_profile")
-            if next_path:
-                url = f"{url}?next={next_path}"
-            return redirect(url)
+            return self._invalid_response(request, user, status)
+        bound = request.session.get(_binding_key(user.pk), "")
+        if bound and hmac.compare_digest(str(bound), token):
+            return self._complete_login(request, user)
+        return self._render_confirm(request, user.email)
 
-        redirect_to = next_path or settings.LOGIN_REDIRECT_URL
-        return redirect(redirect_to)
+    def post(self, request, uidb64, token):
+        user = self._resolve_user(uidb64)
+        status = self._get_token_status(user, token)
+        if status != "valid":
+            return self._invalid_response(request, user, status)
+        return self._complete_login(request, user)
+
+
+class MagicLinkNewAddressLoginView(MagicLinkConfirmView):
+    """Confirm a link sent to an address with no account; the account is made on confirm."""
+
+    @staticmethod
+    def _state(token):
+        email, status = read_new_address_token(token)
+        # Once the account exists the link is spent: a replay must not sign in.
+        if status == "valid" and User.objects.filter(email__iexact=email).exists():
+            return email, "invalid"
+        return email, status
+
+    def get(self, request, token):
+        email, status = self._state(token)
+        if status != "valid":
+            return self._invalid_response(request, None, status)
+        bound = request.session.get(_binding_key(f"new:{email}"), "")
+        if bound and hmac.compare_digest(str(bound), token):
+            return self._create_and_login(request, email)
+        return self._render_confirm(request, email)
+
+    def post(self, request, token):
+        email, status = self._state(token)
+        if status != "valid":
+            return self._invalid_response(request, None, status)
+        return self._create_and_login(request, email)
+
+    def _create_and_login(self, request, email):
+        with transaction.atomic():
+            # On a database with row locks this serialises concurrent confirms of one
+            # address; elsewhere the username's unique constraint is the only guard.
+            list(MagicLinkRequest.objects.select_for_update().filter(email=email))
+            if User.objects.filter(email__iexact=email).exists():
+                return self._invalid_response(request, None, "invalid")
+            try:
+                with transaction.atomic():
+                    user = User.objects.create(username=email, email=email, is_active=True)
+            except IntegrityError:
+                # The username is already taken (a race, or a conflict that appeared since
+                # the request). Never suffix it into a second account.
+                return self._invalid_response(request, None, "invalid")
+        request.session.pop(_binding_key(f"new:{email}"), None)
+        return self._complete_login(request, user)
 
 
 class CompleteProfileView(LoginRequiredMixin, SEOMixin, TemplateView):
@@ -700,23 +829,23 @@ class CompleteProfileView(LoginRequiredMixin, SEOMixin, TemplateView):
         ctx["form"] = CompleteProfileForm(instance=self.request.user)
         return ctx
 
-    def get(self, request):
+    def get(self, request, *args, **kwargs):
         if (
             hasattr(settings, "SHOW_COMPLETE_PROFILE_FORM")
             and settings.SHOW_COMPLETE_PROFILE_FORM
             and request.user.first_name
             and request.user.last_name
         ):
-            redirect_to = request.GET.get("next") or settings.LOGIN_REDIRECT_URL
+            redirect_to = safe_next(request, settings.LOGIN_REDIRECT_URL)
             return redirect(redirect_to)
-        return super().get(request)
+        return super().get(request, *args, **kwargs)
 
     def post(self, request):
         form = CompleteProfileForm(request.POST, instance=request.user)
         if not form.is_valid():
             return self.render_to_response({"form": form})
         form.save()
-        redirect_to = request.GET.get("next") or settings.LOGIN_REDIRECT_URL
+        redirect_to = safe_next(request, settings.LOGIN_REDIRECT_URL)
         return redirect(redirect_to)
 
 
@@ -741,12 +870,12 @@ class QuxSetPasswordView(LoginRequiredMixin, SEOMixin, TemplateView):
         """
         return bool(user.password) and user.has_usable_password()
 
-    def get(self, request):
+    def get(self, request, *args, **kwargs):
         # If user already has a password, redirect them
         if self._has_credential(request.user):
-            redirect_to = request.GET.get("next") or settings.LOGIN_REDIRECT_URL
+            redirect_to = safe_next(request, settings.LOGIN_REDIRECT_URL)
             return redirect(redirect_to)
-        return super().get(request)
+        return super().get(request, *args, **kwargs)
 
     def get_context_data(self, **kwargs):
         ctx = super().get_context_data(**kwargs)
@@ -774,5 +903,5 @@ class QuxSetPasswordView(LoginRequiredMixin, SEOMixin, TemplateView):
         emit(EVENTS.AUTH_PASSWORD_RESET_COMPLETED, ok=True)
 
         # Redirect to next page or default
-        redirect_to = request.GET.get("next") or settings.LOGIN_REDIRECT_URL
+        redirect_to = safe_next(request, settings.LOGIN_REDIRECT_URL)
         return redirect(redirect_to)

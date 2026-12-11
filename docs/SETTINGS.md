@@ -40,7 +40,12 @@ Per-email-address request cap inside `MAGIC_LINK_RATE_PERIOD`.
 ### `MAGIC_LINK_RATE_LIMIT`
 Default: `10`.
 
-Per-IP+UA-fingerprint request cap inside `MAGIC_LINK_RATE_PERIOD`.
+Per-client-address request cap inside `MAGIC_LINK_RATE_PERIOD`. The address comes from `qux.auth.clientip.client_ip` (see `QUX_TRUSTED_PROXY_COUNT`); `User-Agent` is not part of the key.
+
+### `QUX_TRUSTED_PROXY_COUNT`
+Default: `0`.
+
+Number of reverse proxies you operate in front of the app. With `0`, `X-Forwarded-For` is ignored and `REMOTE_ADDR` is the client address. With `N`, the Nth entry from the right of `X-Forwarded-For` is used (entries to its left are client-supplied). Set it to `1` behind a single Apache/nginx; left at `0` behind a proxy, every visitor shares one `MAGIC_LINK_RATE_LIMIT` bucket.
 
 ### `MAGIC_LINK_RATE_PERIOD`
 Default: `3600` (seconds).
@@ -56,6 +61,32 @@ Bot protection: requests submitted faster than this after the form was rendered 
 Default: `300` (seconds).
 
 TTL for OTP codes issued via the CLI auth endpoint (`apiviews.py`).
+
+### How a magic link is consumed
+
+A link is single-use and is tied to the browser that requested it:
+
+- In the **requesting browser**, opening the link signs in with one click.
+- In **any other client** (a mail scanner, a link preview, another device), opening the link shows a "Sign in as ...?" confirm page and changes nothing. Pressing the button (a `POST`) signs in. A scanner therefore cannot use the link up.
+- After a sign-in, by either path, the link and any older link for that account stop working, because the token includes `last_login`.
+
+Links expire after `PASSWORD_RESET_TIMEOUT`. Redirect targets (`next`) must be same-host paths; anything else falls back to `LOGIN_REDIRECT_URL`.
+
+### Magic-link request log and new accounts
+
+An address with no account does **not** get a `User` when it asks for a link. It gets a signed, expiring link (`login/link/new/<token>/`, valid for `PASSWORD_RESET_TIMEOUT`), and the `User` is created when that link is confirmed. The link is spent once the account exists, so signals such as `qux.drf.log`'s default-rule receiver, and any `post_save` receiver in your project, only ever see verified addresses.
+
+Every honoured request is recorded in `qux.auth.models.MagicLinkRequest` (table `qux_magic_link_request`): `email`, `dtm_created`, `requested_from_ip`, `requested_from_user_agent`, `consumed_at`, `consumed_from_ip`, `user`. The `requested_from_*` fields are those of whoever submitted the form, who may not own the mailbox. `consumed_from_ip` is where the link was confirmed from, which is the mailbox owner, so comparing the two shows whether the person who asked is the person who signed in. `consumed_at` is set when a link for that address is used. The address is the one `qux.auth.clientip` trusts, so set `QUX_TRUSTED_PROXY_COUNT` behind a proxy or `requested_from_ip` will be the proxy's address; a forwarded value that is not a real IP address is stored as `NULL`. Requests nobody followed through on:
+
+```python
+MagicLinkRequest.objects.filter(consumed_at__isnull=True)
+```
+
+If another account already uses the address as its **username** but has a different email, the request is refused silently (same page as any request, no mail, no log row, telemetry `refused` with `reason=username_conflict`). qux never signs in to that account, because owning the mailbox does not prove the username was registered by the mailbox owner, and never creates a second account with a suffixed username.
+
+The log stores the email addresses and IP addresses of people who may never become users. These are personal data: cover them in your privacy notice and set your retention period. Delete old rows with `python manage.py purge_magic_link_requests --days 90` (default 90), for example from cron. Keep rows at least as long as the link lifetime.
+
+Upgrading needs `python manage.py migrate` (migration `qux_auth.0007_magiclinkrequest`).
 
 ---
 

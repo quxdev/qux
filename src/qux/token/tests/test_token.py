@@ -345,6 +345,13 @@ class TestCustomTokenCrossUserIsolation(TestCase):
         self.assertEqual(self.client.post(url).status_code, 404)
         self.assertTrue(CustomToken.objects.filter(pk=self.token.pk).exists())
 
+    def test_anonymous_is_sent_to_login_not_an_error(self):
+        self.client.logout()
+        for name in ("edit", "delete"):
+            r = self.client.get(reverse(f"qux_token:{name}", kwargs={"pk": self.token.pk}))
+            self.assertEqual(r.status_code, 302, name)
+            self.assertIn("login", r["Location"], name)
+
     def test_owner_can_still_rename_and_delete(self):
         self.client.force_login(self.owner)
         self.client.post(reverse("qux_token:edit", kwargs={"pk": self.token.pk}), {"name": "new"})

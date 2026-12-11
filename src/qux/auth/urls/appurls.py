@@ -8,6 +8,7 @@ from django.urls import path
 from ..views.appviews import (
     CompleteProfileView,
     MagicLinkLoginView,
+    MagicLinkNewAddressLoginView,
     MagicLinkRequestView,
     QuxActivateView,
     QuxChangePasswordView,
@@ -76,6 +77,12 @@ urlpatterns += [
         "needhelp/",
         TemplateView.as_view(template_name="login.html"),
         name="support_request",
+    ),
+    # Must precede the pk-based route below, which would otherwise match "new".
+    path(
+        "login/link/new/<token>/",
+        MagicLinkNewAddressLoginView.as_view(),
+        name="login_link_new_address",
     ),
     path(
         "login/link/<uidb64>/<token>/",

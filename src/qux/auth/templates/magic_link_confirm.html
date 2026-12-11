@@ -1,0 +1,12 @@
+{% extends "forms/_form.html" %}
+{% block form_title %}{{ title }}{% endblock %}
+{% block form_body %}
+  <form method="post" class="text-center">
+    {% csrf_token %}
+    <p class="lead mb-4">Sign in as <strong>{{ email }}</strong>?</p>
+    <p class="text-muted">If you did not request this link, close this page.</p>
+    <div class="pt-3">
+      <button type="submit" class="btn btn-primary py-2">Sign in</button>
+    </div>
+  </form>
+{% endblock form_body %}

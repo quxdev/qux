@@ -15,6 +15,7 @@ This guide takes a downstream project running the previous qux version (pre-May-
 | `Preference.loaddata` removed | `AttributeError` if anything calls it | LOUD (but zero known consumers) | Use Django's `python manage.py loaddata` instead. See §7. |
 | `pyproject.toml` `[aws]` extra → `[ses]` extra | `pip install qux[aws]` fails | LOUD | Update install command. See §8. |
 | Utility leaf modules live under `qux.utils.<X>` again (not `qux.<X>`) | `ImportError` if importing from the brief flat layout, e.g. `from qux.date import …` | LOUD | Update imports to `qux.utils.<X>`. See §9. |
+| Magic-link hardening (`qux.auth`): new `qux_auth.0007` migration, browser-bound single-use links, new-address links, rate limit keyed by client address only | **`no such table: qux_magic_link_request`** until you migrate; **`QUX_TRUSTED_PROXY_COUNT` left at 0 behind a reverse proxy puts every visitor in one rate-limit bucket** | LOUD (table), **SILENT** (proxy bucket) | Run `manage.py migrate`; set `QUX_TRUSTED_PROXY_COUNT`. See §10. |
 
 The two that need real attention are §1 (Preference/Service) and §2 (drf/log silent behavior change). The rest either have zero known consumers or are handled by tooling.
 
@@ -22,7 +23,7 @@ The two that need real attention are §1 (Preference/Service) and §2 (drf/log s
 
 ## §1. `Preference` + `Service` models removed from `qux.auth`
 
-**What happened:** The `Preference` and `Service` ORM models (and their admin registrations) were removed from `qux.auth.models`. The database tables (`qux_preference`, `qux_service`) were NOT dropped — historical data stays queryable. Migrations stay intact. Only the model classes are gone.
+**What happened:** The `Preference` and `Service` ORM models (and their admin registrations) were removed from `qux.auth.models`. The database tables (`qux_preference`, `qux_service`) were NOT dropped — historical data stays queryable. The migration files `0001`–`0006` were deleted from the package; databases keep their rows in `django_migrations`, which is harmless. Only the model classes are gone. (`qux.auth` later gained one new model, see §10, as migration `0007`.)
 
 **Why:** They were generic key/value-by-name storage that didn't belong in an authentication subpackage. Project-specific (only one downstream consumer in production: odin's battery-spec preferences). qux.auth is now authentication-only.
 
@@ -402,3 +403,20 @@ After running through the relevant sections above, verify:
 6. **Existing data is intact:** `Preference.objects.count()` (via your new model) returns the same number it did before. Same for `Service`, `APIRequestLog`, `qux_preference` table, etc.
 
 If anything from this list fails: file an issue with the symptom + which section you ran through. We'd rather hear about a missed migration step than have you debug it alone.
+
+---
+
+## §10. Magic-link hardening (`qux.auth`)
+
+**What changed, and what each needs from you:**
+
+1. **New table, run `python manage.py migrate`.** `qux_auth.0007_magiclinkrequest` creates `qux_magic_link_request`, a log of magic-link requests that includes the requester's IP address and user agent and the IP address where the link was confirmed. These are personal data. Databases that once ran the old `qux_auth` migrations (`0001`–`0006`) need nothing special; `0007` is numbered to be applied after them.
+2. **Placeholder users are gone.** Requesting a link for an address with no account no longer creates a `User`. The account is created when the emailed link is confirmed. Anything that used "user exists, `last_login` is null" to find people who asked but never signed in should use `MagicLinkRequest.objects.filter(consumed_at__isnull=True)` instead. Existing placeholder users are untouched. Old rows are never purged automatically: run `python manage.py purge_magic_link_requests --days 90` (default 90) from cron.
+3. **Links are single-use and tied to the requesting browser.** Opening a link in the browser that requested it signs in with one click. In any other client (a mail scanner, another device) it shows a "Sign in as …?" confirm page and signs in only on the button press. Links that were already emailed before the upgrade stay valid until they expire but are single-use from then on.
+4. **Set `QUX_TRUSTED_PROXY_COUNT` behind a reverse proxy.** The rate limit now keys on the client address only (not `User-Agent`), and `X-Forwarded-For` is ignored unless you say how many proxies you run in front of the app. **Left at `0` behind Apache/nginx, every visitor shares one `MAGIC_LINK_RATE_LIMIT` bucket (10 per hour by default).** Set it to `1` behind a single proxy. See `docs/SETTINGS.md`.
+5. **`next` redirects are validated.** Sign-in, profile and set-password views send the browser only to same-host targets; anything else falls back to `LOGIN_REDIRECT_URL`.
+6. **Message pages escape their content.** `message.html` no longer marks messages safe. A project that overrides it, or that renders HTML through `messages` context, must build those strings with `format_html` or `mark_safe`.
+7. **`QuxSetPasswordView` is for users without a password.** A user who already has one is sent to `change_password`, which verifies the old password.
+8. **Edit and delete of API tokens are scoped to their owner.** Another user's token id now returns 404.
+
+Pull `docs/SETTINGS.md` for the settings and the request-log details.

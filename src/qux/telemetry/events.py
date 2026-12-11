@@ -247,7 +247,10 @@ def auth_magic_link_requested() -> None:
 
 
 def auth_magic_link_refused(reason: str) -> None:
-    """qux.auth.magic_link.refused — reason: rate_limit / blocked_domain / bot_check."""
+    """qux.auth.magic_link.refused.
+
+    reason: rate_limit / blocked_domain / bot_check / username_conflict / ambiguous_email.
+    """
     emit(EVENTS.AUTH_MAGIC_LINK_REFUSED, ok=False, reason=reason)
 
 
